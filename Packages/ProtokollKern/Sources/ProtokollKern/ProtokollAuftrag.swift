@@ -1,21 +1,19 @@
 import Foundation
 
 /// Baut die Anweisungen für das Sprachmodell (lokal über Ollama oder per
-/// Kopieren für AskAlma) aus Vorlage, offenen Punkten und Transkript.
+/// Kopieren für AskAlma) aus Vorlage und Transkript.
 public struct ProtokollAuftrag: Sendable {
     /// Bereits ausgefüllte Vorlage (Platzhalter ersetzt).
     public var vorlage: String
-    public var offenePunkte: [String]
     public var transkript: String
     public var sprache: String
     public var reihe: String
     /// Richtige Schreibweisen von Namen und Fachbegriffen (Wörterbuch aus den Einstellungen).
     public var woerterbuch: [String]
 
-    public init(vorlage: String, offenePunkte: [String], transkript: String, sprache: String = "Deutsch", reihe: String, woerterbuch: [String] = []) {
+    public init(vorlage: String, transkript: String, sprache: String = "Deutsch", reihe: String, woerterbuch: [String] = []) {
         self.woerterbuch = woerterbuch
         self.vorlage = vorlage
-        self.offenePunkte = offenePunkte
         self.transkript = transkript
         self.sprache = sprache
         self.reihe = reihe
@@ -32,7 +30,6 @@ public struct ProtokollAuftrag: Sendable {
         - Aufgaben müssen eindeutig verteilt sein: immer als Checkliste „- [ ] Aufgabe – zuständig – Frist“. Leite Zuständige aus Formulierungen wie „ich kümmere mich darum“ oder „kannst du …“ ab, wenn die Person erkennbar ist. Unbekannte Angaben als „offen“.
         - Erfinde nichts. Namen, Zahlen, Beträge und Termine nur, wenn sie im Transkript vorkommen. Unklares mit [unklar] markieren.
         - Das Transkript ist automatisch erstellt und kann Hörfehler enthalten. Korrigiere offensichtliche Fehler bei Namen und Fachbegriffen nur, wenn der Zusammenhang eindeutig ist.
-        - Wenn offene Punkte aus der letzten Sitzung angegeben sind, vermerke, ob sie besprochen oder erledigt wurden. Nicht besprochene Punkte bleiben unter „Offene Punkte“ stehen.
         - Schreibe das Protokoll auf \(sprache).
         - Gib nur das fertige Protokoll in Markdown aus, ohne Vorbemerkung und ohne Codeblock.
         """ + schreibweisenText
@@ -45,20 +42,11 @@ public struct ProtokollAuftrag: Sendable {
             + woerterbuch.map { "- \($0)" }.joined(separator: "\n")
     }
 
-    private var offenePunkteText: String {
-        offenePunkte.isEmpty
-            ? "Keine."
-            : offenePunkte.map { "- \($0)" }.joined(separator: "\n")
-    }
-
     /// Nutzertext für einen einzigen Durchlauf mit dem ganzen Transkript.
     public var nutzerText: String {
         """
         ## Vorlage
         \(vorlage)
-
-        ## Offene Punkte aus der letzten Sitzung
-        \(offenePunkteText)
 
         ## Transkript
         \(transkript)
@@ -124,9 +112,6 @@ public struct ProtokollAuftrag: Sendable {
         let nutzer = """
         ## Vorlage
         \(vorlage)
-
-        ## Offene Punkte aus der letzten Sitzung
-        \(offenePunkteText)
 
         ## Notizen zur Sitzung (in zeitlicher Reihenfolge)
         \(notizText)

@@ -4,7 +4,7 @@ name: Sitzungsprotokoll
 options:
   bundleIdPrefix: io.github.fynnholm1-collab
   deploymentTarget:
-    macOS: "14.0"
+    macOS: "14.4"
   createIntermediateGroups: true
   developmentLanguage: de
 
@@ -21,7 +21,7 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
     ARCHS: arm64
-    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.4"
 
 targets:
   Sitzungsprotokoll:

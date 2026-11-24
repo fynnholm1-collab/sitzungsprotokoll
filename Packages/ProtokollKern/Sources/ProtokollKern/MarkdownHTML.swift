@@ -5,6 +5,29 @@ import Foundation
 /// Tabellen, Zitate, Trennlinien sowie **fett**, *kursiv* und `Code`.
 /// Das HTML dient als Zwischenschritt für den Word-Export.
 public enum MarkdownHTML {
+    /// Ebene einer Markdown-Überschrift oder `nil`.
+    static func ueberschriftsebene(_ zeile: String) -> Int? {
+        let rauten = zeile.prefix(while: { $0 == "#" }).count
+        guard rauten > 0, rauten <= 6 else { return nil }
+        let rest = zeile.dropFirst(rauten)
+        return rest.first == " " ? rauten : nil
+    }
+
+    /// Inhalt eines Listenpunkts (`- `, `* `, `+ `, `1. `, `1) `) oder `nil`.
+    static func listeninhalt(_ zeile: String) -> String? {
+        if let erstes = zeile.first, "-*+".contains(erstes), zeile.dropFirst().first == " " {
+            return String(zeile.dropFirst(2))
+        }
+        let ziffern = zeile.prefix(while: { $0.isNumber })
+        if !ziffern.isEmpty {
+            let rest = zeile.dropFirst(ziffern.count)
+            if let zeichen = rest.first, ".)".contains(zeichen), rest.dropFirst().first == " " {
+                return String(rest.dropFirst(2))
+            }
+        }
+        return nil
+    }
+
     public static func html(aus markdown: String, titel: String = "Protokoll") -> String {
         var ausgabe: [String] = []
         var absatz: [String] = []
@@ -54,7 +77,7 @@ public enum MarkdownHTML {
                 continue
             } else { tabelleSchliessen() }
 
-            if let ebene = OffenePunkte.ueberschriftsebene(zeile) {
+            if let ebene = ueberschriftsebene(zeile) {
                 allesSchliessen()
                 let text = zeile.dropFirst(ebene).trimmingCharacters(in: .whitespaces)
                 ausgabe.append("<h\(ebene)>\(inline(text))</h\(ebene)>")
@@ -71,7 +94,7 @@ public enum MarkdownHTML {
                 continue
             } else { zitatSchliessen() }
 
-            if let inhalt = OffenePunkte.listeninhalt(zeile) {
+            if let inhalt = listeninhalt(zeile) {
                 absatzSchliessen()
                 let geordnet = zeile.first?.isNumber == true
                 let art = geordnet ? "ol" : "ul"

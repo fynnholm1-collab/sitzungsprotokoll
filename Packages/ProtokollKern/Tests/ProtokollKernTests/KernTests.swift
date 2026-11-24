@@ -1,59 +1,6 @@
 import XCTest
 @testable import ProtokollKern
 
-final class OffenePunkteTests: XCTestCase {
-    func testLiestOffenePunkteUndUnerledigteAufgaben() {
-        let md = """
-        # Protokoll: AG Bibliothek
-
-        ## Ergebnisse
-        - Neue Signaturen beschlossen
-
-        ## Aufgaben
-        - [ ] Liste der Zeitschriften prüfen – Frau A. – 30.11.
-        - [x] Raumbuchung – Herr B. – erledigt
-        - [ ] Aufgabe – zuständig – Frist
-
-        ## Offene Punkte
-        - Umzug der Handapparate
-        - …
-        1. Budget 2027
-
-        ## Nächste Sitzung
-        - Termin: 12.1.2027
-        """
-        XCTAssertEqual(OffenePunkte.auslesen(aus: md), [
-            "Liste der Zeitschriften prüfen – Frau A. – 30.11.",
-            "Umzug der Handapparate",
-            "Budget 2027",
-        ])
-    }
-
-    func testUnterueberschriftenBleibenImAbschnitt() {
-        let md = """
-        ## Aufgaben
-        ### Lehre
-        - [ ] Modulhandbuch
-        ## Ergebnisse
-        - nicht übernehmen
-        """
-        XCTAssertEqual(OffenePunkte.auslesen(aus: md), ["Modulhandbuch"])
-    }
-
-    func testLetztesProtokollNachDatum() throws {
-        let fm = FileManager.default
-        let ordner = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try fm.createDirectory(at: ordner, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: ordner) }
-        for name in ["2026-10-01 AG.md", "2026-11-05 AG.md", "2026-11-05 AG.docx", "Notizen.md"] {
-            try "x".write(to: ordner.appendingPathComponent(name), atomically: true, encoding: .utf8)
-        }
-        XCTAssertEqual(OffenePunkte.letztesProtokoll(in: ordner)?.lastPathComponent, "2026-11-05 AG.md")
-        let ohne = OffenePunkte.letztesProtokoll(in: ordner, ausser: [ordner.appendingPathComponent("2026-11-05 AG.md")])
-        XCTAssertEqual(ohne?.lastPathComponent, "2026-10-01 AG.md")
-    }
-}
-
 final class DateinamenTests: XCTestCase {
     func testBereinigt() {
         XCTAssertEqual(Dateinamen.bereinigt("AG  Tübingen/Kyoto: Sitzung?"), "AG Tübingen-Kyoto- Sitzung")
@@ -71,20 +18,10 @@ final class DateinamenTests: XCTestCase {
         XCTAssertEqual(Dateinamen.deutschesDatum(datum, zeitzone: zone), "10. November 2026")
     }
 
-    func testFreieDatei() throws {
-        let fm = FileManager.default
-        let ordner = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try fm.createDirectory(at: ordner, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: ordner) }
-        XCTAssertEqual(Dateinamen.freieDatei(basis: "P", endung: "md", in: ordner).lastPathComponent, "P.md")
-        try "x".write(to: ordner.appendingPathComponent("P.md"), atomically: true, encoding: .utf8)
-        XCTAssertEqual(Dateinamen.freieDatei(basis: "P", endung: "md", in: ordner).lastPathComponent, "P (2).md")
-    }
-
-    func testZielordner() {
-        XCTAssertEqual(Sitzungsreihe(name: "AG EU Campus").zielordner, "AG EU Campus")
-        XCTAssertEqual(Sitzungsreihe(name: "X", ordner: "/Gremien/GF/").zielordner, "Gremien/GF")
-        XCTAssertEqual(Sitzungsreihe(name: "AG Öffentlichkeit", ordner: " . ").zielordner, "")
+    func testReiheIgnoriertAltenOrdnerEintrag() throws {
+        // Ältere Einstellungen enthalten noch „ordner“ (Nextcloud); das darf nicht stören.
+        let json = #"{"name": "AG Test", "ordner": "Gremien/AG"}"#.data(using: .utf8)!
+        XCTAssertEqual(try JSONDecoder().decode(Sitzungsreihe.self, from: json).name, "AG Test")
     }
 }
 
@@ -99,13 +36,6 @@ final class VorlagenTests: XCTestCase {
     func testAusfuellen() {
         let text = Vorlagen.ausfuellen("{{reihe}} am {{datum}}, {{teilnehmende}}", werte: ["reihe": "AG", "datum": "1. Mai 2027", "teilnehmende": " "])
         XCTAssertEqual(text, "AG am 1. Mai 2027, –")
-    }
-
-    func testEingebauteVorlagenLiefernKeineOffenenPunkte() {
-        // Die leeren Vorlagen selbst dürfen keine „offenen Punkte“ erzeugen.
-        for (name, vorlage) in Vorlagen.eingebaut {
-            XCTAssertEqual(OffenePunkte.auslesen(aus: vorlage), [], name)
-        }
     }
 
     func testReiheDekodiertMitFehlendenFeldern() throws {
@@ -131,12 +61,19 @@ final class AuftragTests: XCTestCase {
         XCTAssertEqual(teile.map(\.count), [10, 10, 5])
     }
 
-    func testAuftragEnthaeltOffenePunkte() {
-        let a = ProtokollAuftrag(vorlage: "# V", offenePunkte: ["Budget"], transkript: "Hallo", reihe: "AG")
-        XCTAssertTrue(a.askAlmaText.contains("- Budget"))
+    func testAuftragEnthaeltVorlageUndTranskript() {
+        let a = ProtokollAuftrag(vorlage: "# V", transkript: "Hallo", reihe: "AG")
+        XCTAssertTrue(a.askAlmaText.contains("## Vorlage\n# V"))
         XCTAssertTrue(a.askAlmaText.contains("## Transkript\nHallo"))
-        let leer = ProtokollAuftrag(vorlage: "# V", offenePunkte: [], transkript: "Hallo", reihe: "AG")
-        XCTAssertTrue(leer.nutzerText.contains("Keine."))
+        XCTAssertFalse(a.askAlmaText.contains("Offene Punkte aus der letzten Sitzung"))
+    }
+
+    func testMarkdownHilfsfunktionen() {
+        XCTAssertEqual(MarkdownHTML.ueberschriftsebene("## Aufgaben"), 2)
+        XCTAssertNil(MarkdownHTML.ueberschriftsebene("#Kein Titel"))
+        XCTAssertEqual(MarkdownHTML.listeninhalt("- [ ] Punkt"), "[ ] Punkt")
+        XCTAssertEqual(MarkdownHTML.listeninhalt("2) Zwei"), "Zwei")
+        XCTAssertNil(MarkdownHTML.listeninhalt("Text"))
     }
 
     func testModellantwortBereinigt() {
@@ -239,12 +176,12 @@ final class WoerterbuchTests: XCTestCase {
     }
 
     func testAuftragEnthaeltSchreibweisen() {
-        let a = ProtokollAuftrag(vorlage: "# Protokoll", offenePunkte: [], transkript: "Finn sagt …", reihe: "Dienstbesprechung", woerterbuch: ["Fynn Holm", "Japanologie"])
+        let a = ProtokollAuftrag(vorlage: "# Protokoll", transkript: "Finn sagt …", reihe: "Dienstbesprechung", woerterbuch: ["Fynn Holm", "Japanologie"])
         XCTAssertTrue(a.systemText.contains("Schreibweisen von Namen und Begriffen"))
         XCTAssertTrue(a.systemText.contains("- Fynn Holm"))
         XCTAssertTrue(a.teilauftrag(abschnitt: "x", nummer: 1, von: 2).system.contains("- Japanologie"))
         XCTAssertTrue(a.zusammenfuehrung(notizen: ["n"]).system.contains("- Fynn Holm"))
-        let ohne = ProtokollAuftrag(vorlage: "# Protokoll", offenePunkte: [], transkript: "", reihe: "X")
+        let ohne = ProtokollAuftrag(vorlage: "# Protokoll", transkript: "", reihe: "X")
         XCTAssertFalse(ohne.systemText.contains("Schreibweisen"))
     }
 }

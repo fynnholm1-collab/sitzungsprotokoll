@@ -1,14 +1,13 @@
 import AVFoundation
 import AppKit
-import CoreMedia
 import Foundation
-import ScreenCaptureKit
+import CoreAudio
 
 enum AufnahmeFehler: LocalizedError {
     case keinMikrofonZugriff
     case keinBildschirm
     case programmNichtGeoeffnet(String)
-    case bildschirmaufnahmeVerweigert
+    case systemton(String, OSStatus)
 
     var errorDescription: String? {
         switch self {
@@ -18,8 +17,8 @@ enum AufnahmeFehler: LocalizedError {
             return "Es wurde kein Bildschirm gefunden, über den der Systemton aufgenommen werden kann."
         case .programmNichtGeoeffnet(let name):
             return "\(name) ist nicht geöffnet. Öffne zuerst die Online-Sitzung im Browser oder wähle in den Einstellungen „Alle Programme“."
-        case .bildschirmaufnahmeVerweigert:
-            return "Für Online-Sitzungen braucht die App die Erlaubnis „Bildschirm- und Systemaudioaufnahme“. Bitte unter Systemeinstellungen → Datenschutz & Sicherheit erlauben und die App neu starten."
+        case .systemton(let schritt, let status):
+            return "Der Ton anderer Programme kann nicht aufgenommen werden (\(schritt), Fehler \(status)). Bitte unter Systemeinstellungen → Datenschutz & Sicherheit → Bildschirm- & Systemaudioaufnahme bei „Nur Systemaudioaufnahme“ die App „Sitzungsprotokoll“ erlauben und die Aufnahme erneut starten."
         }
     }
 }
@@ -95,90 +94,172 @@ final class MikrofonRecorder {
     }
 }
 
-/// Nimmt den Ton anderer Programme auf (z. B. BigBlueButton im Browser),
-/// über ScreenCaptureKit. Bild wird nicht gespeichert.
-final class SystemtonRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
-    private var stream: SCStream?
+/// Nimmt den Ton anderer Programme auf (z. B. BigBlueButton im Browser) über einen
+/// Core-Audio-Prozess-Tap (macOS 14.4+). Dafür braucht die App nur die Erlaubnis
+/// „Systemaudioaufnahme“, keine Bildschirmaufnahme; es wird kein Bild erfasst.
+final class SystemtonRecorder {
+    private var tapID = AudioObjectID(kAudioObjectUnknown)
+    private var geraetID = AudioObjectID(kAudioObjectUnknown)
+    private var ioProcID: AudioDeviceIOProcID?
     private var datei: AVAudioFile?
-    private var basis: URL?
-    private let warteschlange = DispatchQueue(label: "sitzungsprotokoll.systemton")
+    private var format: AVAudioFormat?
+    private let warteschlange = DispatchQueue(label: "sitzungsprotokoll.systemton", qos: .userInitiated)
+    private let sperre = NSLock()
     private(set) var ersterPuffer: Date?
     private(set) var dateiURL: URL?
     var beiPegel: ((Float) -> Void)?
     var beiFehler: ((Error) -> Void)?
 
-    func starte(basis: URL, bundleID: String) async throws {
-        self.basis = basis
-        let inhalt: SCShareableContent
-        do {
-            inhalt = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        } catch {
-            throw AufnahmeFehler.bildschirmaufnahmeVerweigert
-        }
-        guard let bildschirm = inhalt.displays.first else { throw AufnahmeFehler.keinBildschirm }
-
-        let filter: SCContentFilter
+    func starte(basis: URL, bundleID: String) throws {
+        // 1. Tap beschreiben: alle Programme außer dieser App, oder nur das gewählte Programm.
+        let beschreibung: CATapDescription
         if bundleID.isEmpty {
-            let eigene = inhalt.applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
-            filter = SCContentFilter(display: bildschirm, excludingApplications: eigene, exceptingWindows: [])
+            let eigene = CoreAudioHilfe.prozessObjekt(pid: getpid()).map { [$0] } ?? []
+            beschreibung = CATapDescription(stereoGlobalTapButExcludeProcesses: eigene)
         } else {
-            let programme = inhalt.applications.filter { $0.bundleIdentifier == bundleID }
-            guard !programme.isEmpty else {
+            let prozesse = CoreAudioHilfe.prozessObjekte(bundleIDPraefix: bundleID)
+            guard !prozesse.isEmpty else {
                 let name = Einstellungen.tonquellen.first { $0.id == bundleID }?.name ?? bundleID
                 throw AufnahmeFehler.programmNichtGeoeffnet(name)
             }
-            filter = SCContentFilter(display: bildschirm, including: programme, exceptingWindows: [])
+            beschreibung = CATapDescription(stereoMixdownOfProcesses: prozesse)
+        }
+        beschreibung.uuid = UUID()
+        beschreibung.name = "Sitzungsprotokoll"
+        beschreibung.isPrivate = true
+        beschreibung.muteBehavior = .unmuted
+
+        var status = AudioHardwareCreateProcessTap(beschreibung, &tapID)
+        guard status == noErr else { throw AufnahmeFehler.systemton("Tap", status) }
+
+        // 2. Format des Taps lesen.
+        var asbd = AudioStreamBasicDescription()
+        var groesse = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var adresse = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        status = AudioObjectGetPropertyData(tapID, &adresse, 0, nil, &groesse, &asbd)
+        guard status == noErr, let tapFormat = AVAudioFormat(streamDescription: &asbd) else {
+            stoppe()
+            throw AufnahmeFehler.systemton("Format", status)
+        }
+        format = tapFormat
+
+        // 3. Privates Aggregat-Gerät mit dem Tap anlegen.
+        let ausgabeUID = CoreAudioHilfe.standardAusgabeUID() ?? ""
+        var geraet: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "Sitzungsprotokoll Systemton",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceTapListKey: [[
+                kAudioSubTapDriftCompensationKey: true,
+                kAudioSubTapUIDKey: beschreibung.uuid.uuidString,
+            ]],
+        ]
+        if !ausgabeUID.isEmpty {
+            geraet[kAudioAggregateDeviceMainSubDeviceKey] = ausgabeUID
+            geraet[kAudioAggregateDeviceSubDeviceListKey] = [[kAudioSubDeviceUIDKey: ausgabeUID]]
+        }
+        status = AudioHardwareCreateAggregateDevice(geraet as CFDictionary, &geraetID)
+        guard status == noErr else {
+            stoppe()
+            throw AufnahmeFehler.systemton("Aggregat-Gerät", status)
         }
 
-        let konfiguration = SCStreamConfiguration()
-        konfiguration.capturesAudio = true
-        konfiguration.excludesCurrentProcessAudio = true
-        konfiguration.sampleRate = 48_000
-        konfiguration.channelCount = 2
-        // Das Bild wird nicht gebraucht: so klein und selten wie möglich.
-        konfiguration.width = 16
-        konfiguration.height = 16
-        konfiguration.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-
-        let neuerStream = SCStream(filter: filter, configuration: konfiguration, delegate: self)
-        try neuerStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: warteschlange)
-        try neuerStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: warteschlange)
-        try await neuerStream.startCapture()
-        stream = neuerStream
-    }
-
-    func stoppe() async {
-        try? await stream?.stopCapture()
-        stream = nil
-        warteschlange.sync { datei = nil }
-    }
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, sampleBuffer.isValid, let puffer = Self.pcmPuffer(sampleBuffer) else { return }
-        if datei == nil, let basis {
-            datei = try? Audiodatei.erstelle(basis: basis, format: puffer.format)
-            dateiURL = datei?.url
-            ersterPuffer = Date()
+        // 4. Datei anlegen und Ton in die Datei schreiben.
+        let neueDatei = try Audiodatei.erstelle(basis: basis, format: tapFormat)
+        datei = neueDatei
+        dateiURL = neueDatei.url
+        status = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, geraetID, warteschlange) { [weak self] _, eingang, _, _, _ in
+            self?.verarbeite(eingang)
         }
+        guard status == noErr else {
+            stoppe()
+            throw AufnahmeFehler.systemton("Aufnahme", status)
+        }
+        status = AudioDeviceStart(geraetID, ioProcID)
+        guard status == noErr else {
+            stoppe()
+            throw AufnahmeFehler.systemton("Start", status)
+        }
+    }
+
+    private func verarbeite(_ eingang: UnsafePointer<AudioBufferList>) {
+        guard let format,
+              let puffer = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: eingang, deallocator: nil),
+              puffer.frameLength > 0 else { return }
+        sperre.lock()
+        if ersterPuffer == nil { ersterPuffer = Date() }
         try? datei?.write(from: puffer)
+        sperre.unlock()
         beiPegel?(Audiodatei.pegel(puffer))
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        beiFehler?(error)
+    func stoppe() {
+        if geraetID != kAudioObjectUnknown {
+            if let ioProcID {
+                AudioDeviceStop(geraetID, ioProcID)
+                AudioDeviceDestroyIOProcID(geraetID, ioProcID)
+            }
+            AudioHardwareDestroyAggregateDevice(geraetID)
+        }
+        if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
+        ioProcID = nil
+        geraetID = AudioObjectID(kAudioObjectUnknown)
+        tapID = AudioObjectID(kAudioObjectUnknown)
+        warteschlange.sync {}
+        sperre.lock()
+        datei = nil   // schließt die Datei
+        sperre.unlock()
+    }
+}
+
+/// Kleine Hilfsfunktionen für Core Audio.
+enum CoreAudioHilfe {
+    static func eigenschaft(_ objekt: AudioObjectID, _ selektor: AudioObjectPropertySelector, _ standard: AudioObjectID) -> AudioObjectID {
+        var adresse = AudioObjectPropertyAddress(mSelector: selektor, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var wert = standard
+        var groesse = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = AudioObjectGetPropertyData(objekt, &adresse, 0, nil, &groesse, &wert)
+        return status == noErr ? wert : standard
     }
 
-    static func pcmPuffer(_ sampleBuffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
-        guard let beschreibung = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let asbdZeiger = CMAudioFormatDescriptionGetStreamBasicDescription(beschreibung) else { return nil }
-        var asbd = asbdZeiger.pointee
-        guard let format = AVAudioFormat(streamDescription: &asbd) else { return nil }
-        let frames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
-        guard frames > 0, let puffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
-        puffer.frameLength = frames
-        let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(
-            sampleBuffer, at: 0, frameCount: Int32(frames), into: puffer.mutableAudioBufferList)
-        return status == noErr ? puffer : nil
+    static func zeichenkette(_ objekt: AudioObjectID, _ selektor: AudioObjectPropertySelector) -> String {
+        var adresse = AudioObjectPropertyAddress(mSelector: selektor, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var wert: Unmanaged<CFString>?
+        var groesse = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(objekt, &adresse, 0, nil, &groesse, &wert)
+        guard status == noErr, let wert else { return "" }
+        return wert.takeRetainedValue() as String
+    }
+
+    static func prozessObjekt(pid: pid_t) -> AudioObjectID? {
+        var adresse = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var eingabe = pid
+        var objekt = AudioObjectID(kAudioObjectUnknown)
+        var groesse = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &adresse, UInt32(MemoryLayout<pid_t>.size), &eingabe, &groesse, &objekt)
+        return status == noErr && objekt != kAudioObjectUnknown ? objekt : nil
+    }
+
+    /// Audio-Prozesse, deren Bundle-ID mit dem Präfix beginnt (z. B. Chrome und seine Hilfsprozesse).
+    static func prozessObjekte(bundleIDPraefix: String) -> [AudioObjectID] {
+        var adresse = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var groesse: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &adresse, 0, nil, &groesse) == noErr else { return [] }
+        var liste = [AudioObjectID](repeating: 0, count: Int(groesse) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &adresse, 0, nil, &groesse, &liste) == noErr else { return [] }
+        return liste.filter { objekt in
+            let id = zeichenkette(objekt, kAudioProcessPropertyBundleID)
+            return id == bundleIDPraefix || id.hasPrefix(bundleIDPraefix + ".")
+        }
+    }
+
+    static func standardAusgabeUID() -> String? {
+        let geraet = eigenschaft(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultSystemOutputDevice, AudioObjectID(kAudioObjectUnknown))
+        guard geraet != kAudioObjectUnknown else { return nil }
+        let uid = zeichenkette(geraet, kAudioDevicePropertyDeviceUID)
+        return uid.isEmpty ? nil : uid
     }
 }
 
@@ -224,7 +305,7 @@ final class AufnahmeController: ObservableObject {
             let s = SystemtonRecorder()
             s.beiPegel = { [weak self] p in Task { @MainActor in self?.pegelSystem = p } }
             s.beiFehler = { [weak self] e in Task { @MainActor in self?.fehler = "Systemton-Aufnahme unterbrochen: \(e.localizedDescription)" } }
-            try await s.starte(basis: ordner.appendingPathComponent("system"), bundleID: tonquelle)
+            try s.starte(basis: ordner.appendingPathComponent("system"), bundleID: tonquelle)
             systemton = s
         }
 
@@ -233,7 +314,7 @@ final class AufnahmeController: ObservableObject {
         do {
             try m.starte(basis: ordner.appendingPathComponent("mikrofon"))
         } catch {
-            await systemton?.stoppe()
+            systemton?.stoppe()
             systemton = nil
             throw error
         }
@@ -257,7 +338,7 @@ final class AufnahmeController: ObservableObject {
         timer?.invalidate()
         timer = nil
         mikrofon?.stoppe()
-        await systemton?.stoppe()
+        systemton?.stoppe()
         if let aktivitaet { ProcessInfo.processInfo.endActivity(aktivitaet) }
         aktivitaet = nil
 

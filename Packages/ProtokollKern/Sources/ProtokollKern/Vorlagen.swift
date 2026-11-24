@@ -3,9 +3,7 @@ import Foundation
 /// Eingebaute Protokollvorlagen. Vorlagen sind Markdown-Gerüste mit Platzhaltern
 /// in doppelten geschweiften Klammern, z. B. `{{datum}}`.
 ///
-/// Wichtig für die Übernahme offener Punkte in die nächste Sitzung:
-/// Aufgaben stehen unter einer Überschrift „## Aufgaben“ als Checkliste
-/// (`- [ ] …`), offene Punkte unter „## Offene Punkte“ als Liste.
+/// Aufgaben stehen unter „## Aufgaben“ als Checkliste (`- [ ] …`).
 public enum Vorlagen {
     public static let allgemein = "allgemein"
     public static let geschaeftsfuehrung = "geschaeftsfuehrung"

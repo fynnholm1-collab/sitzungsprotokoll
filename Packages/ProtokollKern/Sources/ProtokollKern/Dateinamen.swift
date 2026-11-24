@@ -35,15 +35,4 @@ public enum Dateinamen {
     public static func protokoll(datum: Date, reihe: String, zeitzone: TimeZone = .current) -> String {
         "\(isoDatum(datum, zeitzone: zeitzone)) \(bereinigt(reihe))"
     }
-
-    /// Ein freier Dateiname im Ordner: hängt bei Bedarf „ (2)“, „ (3)“ … an.
-    public static func freieDatei(basis: String, endung: String, in ordner: URL, fileManager: FileManager = .default) -> URL {
-        var kandidat = ordner.appendingPathComponent("\(basis).\(endung)")
-        var nummer = 2
-        while fileManager.fileExists(atPath: kandidat.path) {
-            kandidat = ordner.appendingPathComponent("\(basis) (\(nummer)).\(endung)")
-            nummer += 1
-        }
-        return kandidat
-    }
 }

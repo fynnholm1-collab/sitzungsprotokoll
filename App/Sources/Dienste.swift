@@ -214,6 +214,9 @@ actor TranskriptionsDienst {
 
 /// Zugriff auf ein lokal laufendes Ollama (https://ollama.com).
 struct OllamaClient {
+    /// Ohne Cache und Cookies, damit Transkripte und Protokolle nirgends zwischengespeichert werden.
+    private static let sitzung = URLSession(configuration: .ephemeral)
+
     var adresse: String
     var modell: String
     var kontext: Int
@@ -261,7 +264,7 @@ struct OllamaClient {
         let daten: Data
         let antwort: URLResponse
         do {
-            (daten, antwort) = try await URLSession.shared.data(for: anfrage)
+            (daten, antwort) = try await Self.sitzung.data(for: anfrage)
         } catch let fehler as URLError where fehler.code == .cannotConnectToHost || fehler.code == .cannotFindHost {
             throw Fehler.nichtErreichbar
         }
@@ -276,7 +279,7 @@ struct OllamaClient {
     }
 
     func modelle() async throws -> [String] {
-        let (daten, _) = try await URLSession.shared.data(from: try url("api/tags"))
+        let (daten, _) = try await Self.sitzung.data(from: try url("api/tags"))
         let json = try JSONSerialization.jsonObject(with: daten) as? [String: Any]
         let liste = json?["models"] as? [[String: Any]] ?? []
         return liste.compactMap { $0["name"] as? String }.sorted()

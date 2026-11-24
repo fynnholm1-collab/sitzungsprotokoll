@@ -68,7 +68,7 @@ struct ContentView: View {
         .confirmationDialog("Sitzung löschen?", isPresented: Binding(get: { zuLoeschen != nil }, set: { if !$0 { zuLoeschen = nil } }), presenting: zuLoeschen) { s in
             Button("Löschen", role: .destructive) { model.loesche(s.id) }
         } message: { s in
-            Text("„\(s.titel)“ mit Aufnahme, Transkript und Entwurf wird von diesem Mac gelöscht. Bereits in der Nextcloud abgelegte Protokolle bleiben erhalten.")
+            Text("„\(s.titel)“ wird mit Aufnahme, Transkript und Entwurf endgültig von diesem Mac gelöscht. Das lässt sich nicht rückgängig machen. Protokolle, die du selbst gespeichert oder hochgeladen hast, bleiben erhalten.")
         }
         .alert("Hinweis", isPresented: Binding(get: { model.fehlermeldung != nil }, set: { if !$0 { model.fehlermeldung = nil } })) {
             Button("OK") { model.fehlermeldung = nil }
@@ -86,7 +86,7 @@ struct SitzungZeile: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: nimmtAuf ? "record.circle.fill" : sitzung.status.symbol)
-                .foregroundStyle(nimmtAuf ? .red : (sitzung.status == .freigegeben ? .green : .secondary))
+                .foregroundStyle(nimmtAuf ? .red : (sitzung.status == .uebergeben ? .green : .secondary))
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 Text(sitzung.titel).lineLimit(1)

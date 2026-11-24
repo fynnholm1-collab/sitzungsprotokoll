@@ -8,22 +8,16 @@ struct SitzungView: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var aufnahme: AufnahmeController
 
-    @State private var offene: (punkte: [String], quelle: String)?
-    @State private var offeneUebernehmen = true
-    @State private var askAlmaAntwort = ""
-    @State private var askAlmaOffen = false
     @State private var kopiertHinweis: String?
     @State private var importieren = false
     @State private var neuAufnehmenFragen = false
     @State private var entwurfErsetzenFragen = false
-    @State private var freigabeFragen = false
-    @State private var freigabeErgebnis: [URL] = []
+    @State private var askAlmaHinweis: String?
 
     private var s: Sitzung { model.sitzung(id) ?? Sitzung(titel: "", reiheID: nil) }
     private var nimmtAuf: Bool { aufnahme.laufendeSitzung == id }
     private var andereAufnahmeLaeuft: Bool { aufnahme.laeuft && !nimmtAuf }
     private var beschaeftigt: Bool { model.taetigkeit[id] != nil }
-    private var offenePunkteFuerAuftrag: [String] { offeneUebernehmen ? (offene?.punkte ?? []) : [] }
 
     private func binding<T>(_ pfad: WritableKeyPath<Sitzung, T>) -> Binding<T> {
         Binding(
@@ -48,18 +42,14 @@ struct SitzungView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 }
-                offenePunkteBereich
                 aufnahmeBereich
                 transkriptBereich
                 protokollBereich
-                freigabeBereich
             }
             .padding(20)
             .frame(maxWidth: 900, alignment: .leading)
         }
         .navigationTitle(s.titel)
-        .onAppear(perform: ladeOffenePunkte)
-        .onChange(of: s.reiheID) { _, _ in ladeOffenePunkte() }
         .fileImporter(isPresented: $importieren, allowedContentTypes: [.audio, .movie]) { ergebnis in
             if case .success(let url) = ergebnis {
                 let zugriff = url.startAccessingSecurityScopedResource()
@@ -67,10 +57,6 @@ struct SitzungView: View {
                 if zugriff { url.stopAccessingSecurityScopedResource() }
             }
         }
-    }
-
-    private func ladeOffenePunkte() {
-        offene = model.offenePunkte(fuer: s)
     }
 
     // MARK: Kopf
@@ -99,27 +85,6 @@ struct SitzungView: View {
             .padding(6)
         } label: {
             Label(s.status.anzeige, systemImage: s.status.symbol)
-        }
-    }
-
-    // MARK: Offene Punkte
-
-    @ViewBuilder
-    private var offenePunkteBereich: some View {
-        if let offene, !offene.punkte.isEmpty {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(offene.punkte, id: \.self) { p in
-                        Label(p, systemImage: "circle").labelStyle(.titleAndIcon)
-                    }
-                    Toggle("Beim Protokoll berücksichtigen", isOn: $offeneUebernehmen)
-                        .padding(.top, 4)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(6)
-            } label: {
-                Text("Offene Punkte aus der letzten Sitzung (\(offene.quelle))")
-            }
         }
     }
 
@@ -160,8 +125,6 @@ struct SitzungView: View {
                                     [s.mikrofonDatei, s.systemDatei].compactMap { model.audioURL(s, $0) })
                             }
                         }
-                    } else if s.status == .freigegeben {
-                        Text("Die Aufnahme wurde nach der Freigabe gelöscht.").foregroundStyle(.secondary)
                     }
 
                     Toggle(isOn: binding(\.einwilligung)) {
@@ -256,132 +219,85 @@ struct SitzungView: View {
 
     private var protokollBereich: some View {
         GroupBox("3 · Protokoll") {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 let hatTranskript = !(s.transkript ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                HStack {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Button {
-                        if s.entwurf.isEmpty { Task { await model.zusammenfassenLokal(id, offenePunkte: offenePunkteFuerAuftrag) } }
-                        else { entwurfErsetzenFragen = true }
-                    } label: {
-                        Label("Lokal zusammenfassen", systemImage: "cpu")
-                    }
-                    .help("Mit dem lokalen Sprachmodell über Ollama (\(model.einstellungen.ollamaModell))")
-                    .disabled(!hatTranskript || beschaeftigt)
-
-                    Button {
-                        let zeichen = model.kopiereFuerAskAlma(id, offenePunkte: offenePunkteFuerAuftrag)
-                        askAlmaOffen = true
+                        let zeichen = model.kopiereFuerAskAlma(id)
                         kopiertHinweis = nil
-                        askAlmaHinweis = "In die Zwischenablage kopiert (\(zeichen.formatted()) Zeichen). In AskAlma einfügen und die Antwort unten wieder einfügen."
+                        askAlmaHinweis = "In die Zwischenablage kopiert (\(zeichen.formatted()) Zeichen). In AskAlma einfügen, das Protokoll dort als Word-Datei herunterladen und bearbeiten."
                     } label: {
                         Label("Für AskAlma kopieren", systemImage: "doc.on.clipboard")
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .disabled(!hatTranskript || beschaeftigt)
+                    if let am = s.uebergebenAm {
+                        Text("Zuletzt kopiert: \(am.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
+                if let askAlmaHinweis {
+                    Label(askAlmaHinweis, systemImage: "checkmark.circle.fill")
+                        .font(.callout).foregroundStyle(.green)
+                }
+                Text("Kopiert werden die Anweisungen, die Vorlage der Sitzungsreihe, das Wörterbuch und das Transkript. Das fertige Protokoll lädst du selbst in die Nextcloud hoch.")
+                    .font(.caption).foregroundStyle(.secondary)
 
-                if askAlmaOffen {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if let askAlmaHinweis { Text(askAlmaHinweis).font(.callout).foregroundStyle(.secondary) }
-                        TextEditor(text: $askAlmaAntwort)
-                            .frame(minHeight: 100, maxHeight: 200)
-                            .border(.quaternary)
+                DisclosureGroup("Alternative: lokal zusammenfassen (Ollama)", isExpanded: $lokalOffen) {
+                    VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Button("Antwort als Entwurf übernehmen") {
-                                model.uebernehmeEntwurf(id, text: askAlmaAntwort)
-                                askAlmaAntwort = ""
-                                askAlmaOffen = false
+                            Button {
+                                if s.entwurf.isEmpty { Task { await model.zusammenfassenLokal(id) } }
+                                else { entwurfErsetzenFragen = true }
+                            } label: {
+                                Label(s.entwurf.isEmpty ? "Lokal zusammenfassen" : "Neu zusammenfassen", systemImage: "cpu")
                             }
-                            .disabled(askAlmaAntwort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            Button("Schließen") { askAlmaOffen = false }
+                            .help("Mit dem lokalen Sprachmodell über Ollama (\(model.einstellungen.ollamaModell))")
+                            .disabled(!hatTranskript || beschaeftigt)
+                            Button {
+                                speichereWord()
+                            } label: {
+                                Label("Als Word speichern …", systemImage: "square.and.arrow.down")
+                            }
+                            .disabled(s.entwurf.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || beschaeftigt)
+                        }
+                        if !s.entwurf.isEmpty {
+                            Text("Entwurf (Markdown, frei bearbeitbar)").font(.caption).foregroundStyle(.secondary)
+                            TextEditor(text: binding(\.entwurf))
+                                .font(.system(.body, design: .monospaced))
+                                .frame(minHeight: 280, maxHeight: 560)
+                                .border(.quaternary)
                         }
                     }
-                    .padding(8)
-                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
-                }
-
-                if !s.entwurf.isEmpty || s.status == .entwurf || s.status == .freigegeben {
-                    Text("Entwurf (Markdown, frei bearbeitbar)").font(.caption).foregroundStyle(.secondary)
-                    TextEditor(text: binding(\.entwurf))
-                        .font(.system(.body, design: .monospaced))
-                        .frame(minHeight: 320, maxHeight: 600)
-                        .border(.quaternary)
-                } else {
-                    Button("Leeren Entwurf aus Vorlage anlegen") {
-                        let a = model.auftrag(fuer: s, offenePunkte: [])
-                        model.uebernehmeEntwurf(id, text: a.vorlage)
-                    }
+                    .padding(.top, 6)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(6)
         }
+        .onAppear { lokalOffen = !s.entwurf.isEmpty }
         .confirmationDialog("Entwurf ersetzen?", isPresented: $entwurfErsetzenFragen) {
             Button("Neuen Entwurf erstellen", role: .destructive) {
-                Task { await model.zusammenfassenLokal(id, offenePunkte: offenePunkteFuerAuftrag) }
+                Task { await model.zusammenfassenLokal(id) }
             }
         } message: {
             Text("Der vorhandene Entwurf mit deinen Änderungen wird überschrieben.")
         }
     }
 
-    @State private var askAlmaHinweis: String?
+    @State private var lokalOffen = false
 
-    // MARK: Freigabe
-
-    private var freigabeBereich: some View {
-        GroupBox("4 · Freigabe in die Nextcloud") {
-            VStack(alignment: .leading, spacing: 10) {
-                let ziele = model.zieldateien(fuer: s)
-                if model.einstellungen.nextcloudURL == nil {
-                    Text("Wähle in den Einstellungen (⌘,) den synchronisierten Nextcloud-Ordner für Protokolle.")
-                        .foregroundStyle(.secondary)
-                } else if model.reihe(fuer: s) == nil {
-                    Text("Ordne die Sitzung einer Sitzungsreihe zu, damit die App den Zielordner kennt.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(s.status == .freigegeben ? "Freigegeben am \(s.freigegebenAm?.formatted(date: .abbreviated, time: .shortened) ?? "–"):" : "Wird abgelegt als:")
-                        .font(.callout)
-                    ForEach(ziele, id: \.self) { url in
-                        Text(url.path).font(.caption.monospaced()).textSelection(.enabled)
-                    }
-                }
-                HStack {
-                    Button {
-                        freigabeFragen = true
-                    } label: {
-                        Label(s.status == .freigegeben ? "Erneut freigeben (ersetzen)" : "Geprüft – freigeben", systemImage: "checkmark.seal")
-                    }
-                    .controlSize(.large)
-                    .disabled(s.entwurf.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ziele.isEmpty || beschaeftigt || nimmtAuf)
-                    if !s.freigegebenePfade.isEmpty {
-                        Button("Im Finder zeigen") {
-                            NSWorkspace.shared.activateFileViewerSelecting(s.freigegebenePfade.map { URL(fileURLWithPath: $0) })
-                        }
-                    }
-                }
-                if let ordner = freigabeErgebnis.first?.deletingLastPathComponent() {
-                    Label("Abgelegt im Ordner „\(ordner.lastPathComponent)“: \(ordner.path)", systemImage: "checkmark.circle.fill")
-                        .font(.callout).foregroundStyle(.green).textSelection(.enabled)
-                }
-                Text("Erst mit diesem Klick wird das Protokoll in den Nextcloud-Ordner gelegt (im Unterordner der Sitzungsreihe; einstellbar unter Einstellungen → Sitzungsreihen). Aufnahme und Transkript gehen nie in die Nextcloud.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(6)
-        }
-        .confirmationDialog("Protokoll freigeben?", isPresented: $freigabeFragen) {
-            Button("Freigeben") {
-                do {
-                    freigabeErgebnis = try model.freigeben(id)
-                    ladeOffenePunkte()
-                } catch {
-                    model.fehlermeldung = error.localizedDescription
-                }
-            }
-        } message: {
-            Text(model.einstellungen.aufnahmeLoeschen
-                 ? "Das Protokoll wird in der Nextcloud abgelegt. Aufnahme und Transkript werden anschließend von diesem Mac gelöscht."
-                 : "Das Protokoll wird in der Nextcloud abgelegt.")
+    private func speichereWord() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "docx") ?? .data]
+        panel.nameFieldStringValue = model.protokollDateiname(s) + ".docx"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let ziel = panel.url else { return }
+        do {
+            try model.speichereAlsWord(id, nach: ziel)
+        } catch {
+            model.fehlermeldung = "Die Word-Datei konnte nicht gespeichert werden: \(error.localizedDescription)"
         }
     }
 }

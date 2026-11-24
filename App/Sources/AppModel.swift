@@ -4,7 +4,6 @@ import ProtokollKern
 
 /// Woher eine Vorlage stammt.
 enum Vorlagenquelle: String {
-    case nextcloud = "Nextcloud (gemeinsam)"
     case lokal = "Nur auf diesem Mac"
     case eingebaut = "Eingebaut"
 }
@@ -26,6 +25,7 @@ final class AppModel: ObservableObject {
         einstellungen = (try? Ablage.decoder.decode(Einstellungen.self, from: Data(contentsOf: Ablage.einstellungen))) ?? Einstellungen()
         reihen = (try? Ablage.decoder.decode([Sitzungsreihe].self, from: Data(contentsOf: Ablage.reihen))) ?? Sitzungsreihe.standard
         ladeSitzungen()
+        alteSitzungenLoeschen()
         spracherkennungVorbereiten()
     }
 
@@ -105,11 +105,53 @@ final class AppModel: ObservableObject {
         return s
     }
 
-    func loesche(_ id: UUID) {
-        guard aufnahme.laufendeSitzung != id else { return }
-        try? FileManager.default.removeItem(at: Ablage.sitzungen.appendingPathComponent(id.uuidString))
+    /// Löscht eine Sitzung vollständig: Aufnahme(n), Transkript, Entwurf und Einstellungen der
+    /// Sitzung liegen alle in ihrem eigenen Ordner, der als Ganzes entfernt wird. Danach wird
+    /// geprüft, dass der Ordner wirklich weg ist. Enthält die Zwischenablage noch den für
+    /// AskAlma kopierten Text dieser Sitzung, wird sie geleert.
+    @discardableResult
+    func loesche(_ id: UUID) -> Bool {
+        guard aufnahme.laufendeSitzung != id else {
+            fehlermeldung = "Die Sitzung wird gerade aufgenommen. Bitte zuerst die Aufnahme beenden."
+            return false
+        }
+        guard taetigkeit[id] == nil else {
+            fehlermeldung = "Für diese Sitzung läuft gerade eine Transkription oder Zusammenfassung. Bitte warten, bis sie fertig ist."
+            return false
+        }
+        let ordner = Ablage.sitzungen.appendingPathComponent(id.uuidString, isDirectory: true)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: ordner.path) {
+            do {
+                try fm.removeItem(at: ordner)
+            } catch {
+                fehlermeldung = "Die Sitzung konnte nicht vollständig gelöscht werden: \(error.localizedDescription)\nOrdner: \(ordner.path)"
+                return false
+            }
+        }
+        guard !fm.fileExists(atPath: ordner.path) else {
+            fehlermeldung = "Die Sitzung konnte nicht vollständig gelöscht werden. Ordner: \(ordner.path)"
+            return false
+        }
+        if let kopie = zwischenablage, kopie.sitzung == id, NSPasteboard.general.changeCount == kopie.zaehler {
+            NSPasteboard.general.clearContents()
+            zwischenablage = nil
+        }
         sitzungen.removeAll { $0.id == id }
         if auswahl == id { auswahl = nil }
+        return true
+    }
+
+    /// Welche Sitzung zuletzt für AskAlma in die Zwischenablage kopiert wurde (und deren Stand).
+    private var zwischenablage: (sitzung: UUID, zaehler: Int)?
+
+    /// Löscht Sitzungen, die älter sind als in den Einstellungen festgelegt (beim Start der App).
+    func alteSitzungenLoeschen() {
+        let tage = einstellungen.autoLoeschenTage
+        guard tage > 0, !aufnahme.laeuft else { return }
+        let grenze = Date().addingTimeInterval(-Double(tage) * 86_400)
+        let alte = sitzungen.filter { $0.datum < grenze && taetigkeit[$0.id] == nil }
+        for s in alte { loesche(s.id) }
     }
 
     // MARK: Aufnahme
@@ -220,107 +262,76 @@ final class AppModel: ObservableObject {
 
     // MARK: Vorlagen
 
-    var nextcloudVorlagenOrdner: URL? {
-        einstellungen.nextcloudURL?.appendingPathComponent(Ablage.nextcloudVorlagenOrdner, isDirectory: true)
-    }
-
-    /// Sucht eine Vorlage: zuerst gemeinsam in der Nextcloud, dann lokal, dann eingebaut.
+    /// Sucht eine Vorlage: zuerst lokal (eigene oder importierte), dann eingebaut.
     func vorlage(_ schluessel: String) -> (text: String, quelle: Vorlagenquelle) {
-        let datei = "\(schluessel).md"
-        if let ordner = nextcloudVorlagenOrdner,
-           let text = try? String(contentsOf: ordner.appendingPathComponent(datei), encoding: .utf8) {
-            return (text, .nextcloud)
-        }
-        if let text = try? String(contentsOf: Ablage.vorlagen.appendingPathComponent(datei), encoding: .utf8) {
+        if let text = try? String(contentsOf: Ablage.vorlagen.appendingPathComponent("\(schluessel).md"), encoding: .utf8) {
             return (text, .lokal)
         }
         return (Vorlagen.eingebaut[schluessel] ?? Vorlagen.eingebaut[Vorlagen.allgemein]!, .eingebaut)
     }
 
-    /// Alle bekannten Vorlagen (eingebaut, lokal und in der Nextcloud).
+    /// Alle bekannten Vorlagen (eingebaut und lokal).
     func vorlagenSchluessel() -> [String] {
         var schluessel = Set(Vorlagen.eingebaut.keys)
-        for ordner in [Ablage.vorlagen, nextcloudVorlagenOrdner].compactMap({ $0 }) {
-            let dateien = (try? FileManager.default.contentsOfDirectory(at: ordner, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-            for d in dateien where d.pathExtension.lowercased() == "md" {
-                schluessel.insert(d.deletingPathExtension().lastPathComponent)
-            }
+        let dateien = (try? FileManager.default.contentsOfDirectory(at: Ablage.vorlagen, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        for d in dateien where d.pathExtension.lowercased() == "md" {
+            schluessel.insert(d.deletingPathExtension().lastPathComponent)
         }
         return schluessel.sorted { Vorlagen.anzeigename($0).localizedCompare(Vorlagen.anzeigename($1)) == .orderedAscending }
     }
 
-    /// Speichert eine Vorlage dort, woher sie stammt (eingebaute Vorlagen werden lokal gespeichert).
+    /// Speichert eine Vorlage lokal (eingebaute Vorlagen werden dabei lokal überschrieben).
     func speichereVorlage(_ schluessel: String, text: String) throws {
-        let ziel: URL
-        if vorlage(schluessel).quelle == .nextcloud, let ordner = nextcloudVorlagenOrdner {
-            ziel = ordner
-        } else {
-            ziel = Ablage.vorlagen
-        }
-        try text.write(to: ziel.appendingPathComponent("\(Dateinamen.bereinigt(schluessel)).md"), atomically: true, encoding: .utf8)
+        try text.write(to: Ablage.vorlagen.appendingPathComponent("\(Dateinamen.bereinigt(schluessel)).md"), atomically: true, encoding: .utf8)
         objectWillChange.send()
     }
 
-    /// Legt alle Vorlagen und die Liste der Sitzungsreihen im gemeinsamen Nextcloud-Ordner ab,
-    /// damit Kolleg:innen dieselben Vorlagen nutzen. Vorhandene Dateien bleiben unverändert.
-    func vorlagenInNextcloudBereitstellen() throws -> Int {
-        guard let ordner = nextcloudVorlagenOrdner else { throw NextcloudFehler.keinOrdner }
-        try FileManager.default.createDirectory(at: ordner, withIntermediateDirectories: true)
-        var anzahl = 0
-        for schluessel in vorlagenSchluessel() {
-            let ziel = ordner.appendingPathComponent("\(schluessel).md")
-            guard !FileManager.default.fileExists(atPath: ziel.path) else { continue }
-            try vorlage(schluessel).text.write(to: ziel, atomically: true, encoding: .utf8)
-            anzahl += 1
-        }
-        try Ablage.encoder.encode(reihen).write(to: ordner.appendingPathComponent("reihen.json"), options: .atomic)
-        objectWillChange.send()
-        return anzahl
+    // MARK: Reihen und Vorlagen weitergeben
+
+    /// Inhalt einer Export-Datei: Sitzungsreihen und alle Vorlagen, damit Kolleg:innen
+    /// dieselben Reihen und Vorlagen nutzen können. Enthält keine Sitzungsdaten.
+    struct Paket: Codable {
+        var format = "sitzungsprotokoll-vorlagen"
+        var version = 1
+        var reihen: [Sitzungsreihe]
+        var vorlagen: [String: String]
     }
 
-    /// Übernimmt die Sitzungsreihen aus dem gemeinsamen Nextcloud-Ordner.
-    func reihenAusNextcloudUebernehmen() throws -> Int {
-        guard let ordner = nextcloudVorlagenOrdner else { throw NextcloudFehler.keinOrdner }
-        let daten = try Data(contentsOf: ordner.appendingPathComponent("reihen.json"))
-        let neue = try Ablage.decoder.decode([Sitzungsreihe].self, from: daten)
-        var hinzugefuegt = 0
-        for reihe in neue {
-            if let i = reihen.firstIndex(where: { $0.id == reihe.id || $0.name == reihe.name }) {
-                let alteID = reihen[i].id
-                reihen[i] = reihe
-                reihen[i].id = alteID
+    func exportiereReihenUndVorlagen(nach ziel: URL) throws {
+        var vorlagen: [String: String] = [:]
+        for schluessel in vorlagenSchluessel() { vorlagen[schluessel] = vorlage(schluessel).text }
+        let paket = Paket(reihen: reihen, vorlagen: vorlagen)
+        try Ablage.encoder.encode(paket).write(to: ziel, options: .atomic)
+    }
+
+    /// Übernimmt Reihen und Vorlagen aus einer Export-Datei. Gleichnamige Reihen und
+    /// Vorlagen werden ersetzt, alle anderen bleiben erhalten.
+    func importiereReihenUndVorlagen(von quelle: URL) throws -> (reihen: Int, vorlagen: Int) {
+        let paket = try Ablage.decoder.decode(Paket.self, from: Data(contentsOf: quelle))
+        guard paket.format == "sitzungsprotokoll-vorlagen" else { throw ImportFehler.falschesFormat }
+        for (schluessel, text) in paket.vorlagen { try speichereVorlage(schluessel, text: text) }
+        var neu = reihen
+        for reihe in paket.reihen {
+            if let i = neu.firstIndex(where: { $0.id == reihe.id || $0.name == reihe.name }) {
+                let alteID = neu[i].id
+                neu[i] = reihe
+                neu[i].id = alteID
             } else {
-                reihen.append(reihe)
-                hinzugefuegt += 1
+                neu.append(reihe)
             }
         }
-        return hinzugefuegt
+        reihen = neu
+        return (paket.reihen.count, paket.vorlagen.count)
     }
 
-    // MARK: Offene Punkte
-
-    /// Offene Punkte aus dem letzten Protokoll derselben Reihe.
-    func offenePunkte(fuer sitzung: Sitzung) -> (punkte: [String], quelle: String)? {
-        guard let reihe = self.reihe(fuer: sitzung) else { return nil }
-        let eigene = sitzung.freigegebenePfade.map { URL(fileURLWithPath: $0) }
-        if let ordner = zielordner(fuer: reihe),
-           let datei = OffenePunkte.letztesProtokoll(in: ordner, ausser: eigene),
-           let text = try? String(contentsOf: datei, encoding: .utf8) {
-            return (OffenePunkte.auslesen(aus: text), datei.lastPathComponent)
-        }
-        // Sonst: letzte freigegebene Sitzung dieser Reihe auf diesem Mac.
-        let frueher = sitzungen
-            .filter { $0.reiheID == reihe.id && $0.id != sitzung.id && $0.status == .freigegeben && $0.datum < sitzung.datum }
-            .max { $0.datum < $1.datum }
-        if let frueher {
-            return (OffenePunkte.auslesen(aus: frueher.entwurf), "\(frueher.titel), \(Dateinamen.deutschesDatum(frueher.datum))")
-        }
-        return nil
+    enum ImportFehler: LocalizedError {
+        case falschesFormat
+        var errorDescription: String? { "Die Datei enthält keine Reihen und Vorlagen der App Sitzungsprotokoll." }
     }
 
     // MARK: Protokoll
 
-    func auftrag(fuer s: Sitzung, offenePunkte: [String]) -> ProtokollAuftrag {
+    func auftrag(fuer s: Sitzung) -> ProtokollAuftrag {
         let reihe = self.reihe(fuer: s)
         let vorlagenText = vorlage(reihe?.vorlage ?? Vorlagen.allgemein).text
         let ausgefuellt = Vorlagen.ausfuellen(vorlagenText, werte: [
@@ -332,7 +343,6 @@ final class AppModel: ObservableObject {
         ])
         return ProtokollAuftrag(
             vorlage: ausgefuellt,
-            offenePunkte: offenePunkte,
             transkript: s.transkript ?? "",
             sprache: reihe?.protokollsprache ?? "Deutsch",
             reihe: reihe?.name ?? s.titel,
@@ -340,14 +350,14 @@ final class AppModel: ObservableObject {
     }
 
     /// Erstellt den Protokollentwurf mit dem lokalen Sprachmodell (Ollama).
-    func zusammenfassenLokal(_ id: UUID, offenePunkte: [String]) async {
+    func zusammenfassenLokal(_ id: UUID) async {
         guard let s = sitzung(id), taetigkeit[id] == nil else { return }
         guard einstellungen.ollamaIstLokal else {
             fehlermeldung = "Die Ollama-Adresse zeigt nicht auf diesen Mac. Aus Datenschutzgründen fasst die App nur lokal zusammen."
             return
         }
         let client = OllamaClient(adresse: einstellungen.ollamaAdresse, modell: einstellungen.ollamaModell, kontext: einstellungen.ollamaKontext)
-        let auftrag = self.auftrag(fuer: s, offenePunkte: offenePunkte)
+        let auftrag = self.auftrag(fuer: s)
         // Etwa 3,5 Zeichen pro Token; Platz für Vorlage und Antwort lassen.
         let maxZeichen = max(8_000, Int(Double(einstellungen.ollamaKontext) * 3.5 * 0.55))
         taetigkeit[id] = "Protokoll wird vorbereitet …"
@@ -374,7 +384,7 @@ final class AppModel: ObservableObject {
             }
             aendere(id) {
                 $0.entwurf = ergebnis
-                if $0.status != .freigegeben { $0.status = .entwurf }
+                if $0.status != .uebergeben { $0.status = .entwurf }
             }
         } catch {
             fehlermeldung = "Zusammenfassung fehlgeschlagen: \(error.localizedDescription)"
@@ -382,91 +392,30 @@ final class AppModel: ObservableObject {
     }
 
     /// Kopiert Anweisungen, Vorlage und Transkript für AskAlma in die Zwischenablage.
-    func kopiereFuerAskAlma(_ id: UUID, offenePunkte: [String]) -> Int {
+    func kopiereFuerAskAlma(_ id: UUID) -> Int {
         guard let s = sitzung(id) else { return 0 }
-        let text = auftrag(fuer: s, offenePunkte: offenePunkte).askAlmaText
+        let text = auftrag(fuer: s).askAlmaText
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        zwischenablage = (id, NSPasteboard.general.changeCount)
+        aendere(id) {
+            $0.status = .uebergeben
+            $0.uebergebenAm = Date()
+        }
         if let url = URL(string: einstellungen.askAlmaAdresse.trimmingCharacters(in: .whitespaces)), url.scheme?.hasPrefix("http") == true {
             NSWorkspace.shared.open(url)
         }
         return text.count
     }
 
-    func uebernehmeEntwurf(_ id: UUID, text: String) {
-        aendere(id) {
-            $0.entwurf = Modellantwort.bereinigt(text)
-            if $0.status != .freigegeben { $0.status = .entwurf }
-        }
+    /// Vorgeschlagener Dateiname für das Protokoll, z. B. „2026-11-10 Geschäftsführung“.
+    func protokollDateiname(_ s: Sitzung) -> String {
+        Dateinamen.protokoll(datum: s.datum, reihe: reihe(fuer: s)?.name ?? s.titel)
     }
 
-    // MARK: Nextcloud-Freigabe
-
-    enum NextcloudFehler: LocalizedError {
-        case keinOrdner, ordnerFehlt(String), keinFormat, keineReihe
-
-        var errorDescription: String? {
-            switch self {
-            case .keinOrdner: return "Bitte zuerst in den Einstellungen den Nextcloud-Protokollordner wählen."
-            case .ordnerFehlt(let pfad): return "Der Nextcloud-Ordner ist nicht erreichbar: \(pfad). Läuft der Nextcloud-Client?"
-            case .keinFormat: return "Bitte in den Einstellungen mindestens ein Dateiformat (Word oder Markdown) wählen."
-            case .keineReihe: return "Bitte der Sitzung eine Sitzungsreihe zuordnen."
-            }
-        }
-    }
-
-    func zielordner(fuer reihe: Sitzungsreihe) -> URL? {
-        guard let wurzel = einstellungen.nextcloudURL else { return nil }
-        let unterordner = reihe.zielordner
-        return unterordner.isEmpty ? wurzel : wurzel.appendingPathComponent(unterordner, isDirectory: true)
-    }
-
-    /// Geplante Zieldateien der Freigabe.
-    func zieldateien(fuer s: Sitzung) -> [URL] {
-        if !s.freigegebenePfade.isEmpty { return s.freigegebenePfade.map { URL(fileURLWithPath: $0) } }
-        guard let reihe = self.reihe(fuer: s), let ordner = zielordner(fuer: reihe) else { return [] }
-        let basis = Dateinamen.protokoll(datum: s.datum, reihe: reihe.name)
-        var dateien: [URL] = []
-        if einstellungen.formatWord { dateien.append(Dateinamen.freieDatei(basis: basis, endung: "docx", in: ordner)) }
-        if einstellungen.formatMarkdown { dateien.append(Dateinamen.freieDatei(basis: basis, endung: "md", in: ordner)) }
-        return dateien
-    }
-
-    /// Legt das geprüfte Protokoll im Nextcloud-Ordner der Reihe ab. Nur auf ausdrücklichen Klick.
-    func freigeben(_ id: UUID) throws -> [URL] {
-        guard let s = sitzung(id) else { return [] }
-        guard let wurzel = einstellungen.nextcloudURL else { throw NextcloudFehler.keinOrdner }
-        guard FileManager.default.fileExists(atPath: wurzel.path) else { throw NextcloudFehler.ordnerFehlt(wurzel.path) }
-        guard reihe(fuer: s) != nil else { throw NextcloudFehler.keineReihe }
-        let dateien = zieldateien(fuer: s)
-        guard !dateien.isEmpty else { throw NextcloudFehler.keinFormat }
-
-        for datei in dateien {
-            try FileManager.default.createDirectory(at: datei.deletingLastPathComponent(), withIntermediateDirectories: true)
-            switch datei.pathExtension.lowercased() {
-            case "docx":
-                try WordExport.daten(markdown: s.entwurf, titel: s.titel).write(to: datei, options: .atomic)
-            default:
-                try s.entwurf.write(to: datei, atomically: true, encoding: .utf8)
-            }
-        }
-
-        let loeschen = einstellungen.aufnahmeLoeschen
-        if loeschen {
-            for datei in [s.mikrofonDatei, s.systemDatei].compactMap({ $0 }) {
-                try? FileManager.default.removeItem(at: Ablage.ordner(fuer: id).appendingPathComponent(datei))
-            }
-        }
-        aendere(id) {
-            $0.freigegebenePfade = dateien.map(\.path)
-            $0.freigegebenAm = Date()
-            $0.status = .freigegeben
-            if loeschen {
-                $0.mikrofonDatei = nil
-                $0.systemDatei = nil
-                $0.transkript = nil
-            }
-        }
-        return dateien
+    /// Speichert den (lokal erstellten) Entwurf als Word-Datei an einem frei gewählten Ort.
+    func speichereAlsWord(_ id: UUID, nach ziel: URL) throws {
+        guard let s = sitzung(id) else { return }
+        try WordExport.daten(markdown: s.entwurf, titel: s.titel).write(to: ziel, options: .atomic)
     }
 }

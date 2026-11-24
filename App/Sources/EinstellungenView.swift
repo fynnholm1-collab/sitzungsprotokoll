@@ -1,6 +1,7 @@
 import AppKit
 import ProtokollKern
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct EinstellungenView: View {
     var body: some View {
@@ -35,35 +36,27 @@ private struct AllgemeinTab: View {
         Form {
             Section("Protokolle") {
                 TextField("Dein Name (Protokollführung)", text: $model.einstellungen.eigenerName)
-                LabeledContent("Nextcloud-Protokollordner") {
-                    HStack {
-                        Text(model.einstellungen.nextcloudOrdner.isEmpty ? "nicht gewählt" : model.einstellungen.nextcloudOrdner)
-                            .lineLimit(1).truncationMode(.middle)
-                            .foregroundStyle(model.einstellungen.nextcloudOrdner.isEmpty ? .secondary : .primary)
-                        Button("Wählen …") {
-                            if let url = waehleOrdner(start: model.einstellungen.nextcloudURL,
-                                                      titel: "Wähle den lokal synchronisierten Nextcloud-Ordner, in dem die Protokolle liegen.") {
-                                model.einstellungen.nextcloudOrdner = url.path
-                            }
-                        }
-                    }
+            }
+            Section("Datenschutz") {
+                Picker("Sitzungen automatisch löschen", selection: Binding(
+                    get: { String(model.einstellungen.autoLoeschenTage) },
+                    set: { model.einstellungen.autoLoeschenTage = Int($0) ?? 0 })) {
+                    ForEach(Einstellungen.autoLoeschenOptionen) { Text($0.name).tag($0.id) }
                 }
-                Text("Das ist der Ordner auf deinem Mac, den der Nextcloud-Client synchronisiert. Darin liegen die Unterordner der Sitzungsreihen.")
+                Text("Gelöscht werden Aufnahme, Transkript und Entwurf von Sitzungen, deren Datum länger zurückliegt. Geprüft wird beim Start der App. Einzelne Sitzungen löschst du jederzeit über einen Rechtsklick in der Liste. Der Ordner mit den Sitzungen ist von Time-Machine-Backups ausgenommen.")
                     .font(.caption).foregroundStyle(.secondary)
-                Toggle("Word-Datei (.docx) ablegen", isOn: $model.einstellungen.formatWord)
-                Toggle("Markdown-Datei (.md) ablegen (für Obsidian und für „offene Punkte“)", isOn: $model.einstellungen.formatMarkdown)
-                Toggle("Aufnahme und Transkript nach der Freigabe löschen", isOn: $model.einstellungen.aufnahmeLoeschen)
+                Button("Ordner mit den Sitzungen im Finder zeigen") { NSWorkspace.shared.open(Ablage.sitzungen) }
             }
             Section("Online-Sitzungen") {
                 Picker("Ton aufnehmen von", selection: $model.einstellungen.tonquelle) {
                     ForEach(Einstellungen.tonquellen) { Text($0.name).tag($0.id) }
                 }
-                Text("„Alle Programme“ ist am zuverlässigsten. Schalte dann Mitteilungstöne aus (Fokus „Nicht stören“).")
+                Text("„Alle Programme“ ist am zuverlässigsten. Schalte dann Mitteilungstöne aus (Fokus „Nicht stören“). Beim ersten Mal fragt macOS nach der Erlaubnis „Systemaudioaufnahme“.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Doppelte Stellen entfernen, wenn das Mikrofon den Lautsprecher mit aufnimmt", isOn: $model.einstellungen.echoFilter)
                 HStack {
                     Button("Mikrofon-Freigabe öffnen") { AufnahmeController.oeffneDatenschutzEinstellungen("Privacy_Microphone") }
-                    Button("Bildschirm-/Audioaufnahme öffnen") { AufnahmeController.oeffneDatenschutzEinstellungen("Privacy_ScreenCapture") }
+                    Button("Systemaudioaufnahme öffnen") { AufnahmeController.oeffneDatenschutzEinstellungen("Privacy_ScreenCapture") }
                 }
             }
             Section("Hinweis zur Einwilligung") {
@@ -210,24 +203,31 @@ private struct ReihenTab: View {
                 }
                 Spacer()
                 Divider()
-                Text("Gemeinsam nutzen").font(.headline)
-                Text("Lege Vorlagen und Reihen im Nextcloud-Ordner „\(Ablage.nextcloudVorlagenOrdner)“ ab, damit Kolleg:innen sie übernehmen können.")
+                Text("Mit Kolleg:innen teilen").font(.headline)
+                Text("Exportiert alle Sitzungsreihen und Vorlagen in eine Datei. Wer sie importiert, erhält dieselben Reihen und Vorlagen; gleichnamige werden ersetzt. Sitzungen, Aufnahmen und Transkripte sind nicht enthalten.")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
-                    Button("In Nextcloud bereitstellen") {
+                    Button("Exportieren …") {
+                        let panel = NSSavePanel()
+                        panel.allowedContentTypes = [.json]
+                        panel.nameFieldStringValue = "Sitzungsprotokoll Reihen und Vorlagen.json"
+                        guard panel.runModal() == .OK, let url = panel.url else { return }
                         do {
-                            let n = try model.vorlagenInNextcloudBereitstellen()
-                            meldung = "Bereitgestellt: Reihen und \(n) neue Vorlage(n)."
+                            try model.exportiereReihenUndVorlagen(nach: url)
+                            meldung = "Exportiert nach \(url.lastPathComponent)."
                         } catch { meldung = error.localizedDescription }
                     }
-                    Button("Reihen aus Nextcloud übernehmen") {
+                    Button("Importieren …") {
+                        let panel = NSOpenPanel()
+                        panel.allowedContentTypes = [.json]
+                        panel.allowsMultipleSelection = false
+                        guard panel.runModal() == .OK, let url = panel.url else { return }
                         do {
-                            let n = try model.reihenAusNextcloudUebernehmen()
-                            meldung = "Übernommen, \(n) neue Reihe(n)."
-                        } catch { meldung = "Keine gemeinsame Reihenliste gefunden." }
+                            let n = try model.importiereReihenUndVorlagen(von: url)
+                            meldung = "Übernommen: \(n.reihen) Reihe(n), \(n.vorlagen) Vorlage(n)."
+                        } catch { meldung = error.localizedDescription }
                     }
                 }
-                .disabled(model.einstellungen.nextcloudURL == nil)
                 if let meldung { Text(meldung).font(.caption) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -245,31 +245,6 @@ private struct ReiheEditor: View {
             Picker("Vorlage", selection: $reihe.vorlage) {
                 ForEach(model.vorlagenSchluessel(), id: \.self) { Text(Vorlagen.anzeigename($0)).tag($0) }
             }
-            LabeledContent("Nextcloud-Unterordner") {
-                HStack {
-                    TextField("", text: $reihe.ordner, prompt: Text(Dateinamen.bereinigt(reihe.name)))
-                    Button("Wählen …") {
-                        guard let wurzel = model.einstellungen.nextcloudURL else { return }
-                        if let url = waehleOrdner(start: reihe.zielordner.isEmpty ? wurzel : wurzel.appendingPathComponent(reihe.zielordner),
-                                                  titel: "Wähle den bestehenden Nextcloud-Ordner für „\(reihe.name)“.") {
-                            let w = wurzel.resolvingSymlinksInPath().path
-                            let p = url.resolvingSymlinksInPath().path
-                            if p.hasPrefix(w + "/") {
-                                reihe.ordner = String(p.dropFirst(w.count + 1))
-                            } else if p == w {
-                                reihe.ordner = Sitzungsreihe.hauptordner
-                            } else {
-                                model.fehlermeldung = "Der Ordner muss innerhalb des Nextcloud-Protokollordners liegen."
-                            }
-                        }
-                    }
-                    .disabled(model.einstellungen.nextcloudURL == nil)
-                }
-            }
-            Text(reihe.zielordner.isEmpty
-                 ? "Protokolle dieser Reihe werden direkt im Nextcloud-Protokollordner abgelegt."
-                 : "Protokolle dieser Reihe werden im Unterordner „\(reihe.zielordner)“ des Nextcloud-Protokollordners abgelegt. Für den Protokollordner selbst „.“ eintragen oder ihn über „Wählen …“ auswählen.")
-                .font(.caption).foregroundStyle(.secondary)
             Toggle("Findet meist online statt", isOn: $reihe.meistOnline)
             Picker("Protokollsprache", selection: $reihe.protokollsprache) {
                 ForEach(Einstellungen.protokollsprachen, id: \.self) { Text($0).tag($0) }
@@ -325,7 +300,7 @@ private struct VorlagenTab: View {
                         Button("Lokalen Vorlagenordner öffnen") { NSWorkspace.shared.open(Ablage.vorlagen) }
                         if let meldung { Text(meldung).font(.caption) }
                     }
-                    Text("Platzhalter: {{titel}}, {{reihe}}, {{datum}}, {{teilnehmende}}, {{protokoll}}. Aufgaben als „- [ ] …“ unter „## Aufgaben“ und offene Punkte unter „## Offene Punkte“ werden in die nächste Sitzung übernommen.")
+                    Text("Platzhalter: {{titel}}, {{reihe}}, {{datum}}, {{teilnehmende}}, {{protokoll}}. Die Vorlage der Sitzungsreihe wird beim Kopieren für AskAlma mitgegeben.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     Text("Wähle links eine Vorlage.").foregroundStyle(.secondary)

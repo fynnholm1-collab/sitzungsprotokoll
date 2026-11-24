@@ -5,7 +5,7 @@ import ProtokollKern
 /// Alles liegt nur lokal unter ~/Library/Application Support/Sitzungsprotokoll.
 struct Sitzung: Codable, Identifiable, Equatable {
     enum Status: String, Codable {
-        case neu, aufgenommen, transkribiert, entwurf, freigegeben
+        case neu, aufgenommen, transkribiert, entwurf, uebergeben
 
         var anzeige: String {
             switch self {
@@ -13,7 +13,7 @@ struct Sitzung: Codable, Identifiable, Equatable {
             case .aufgenommen: return "Aufgenommen"
             case .transkribiert: return "Transkribiert"
             case .entwurf: return "Entwurf"
-            case .freigegeben: return "Freigegeben"
+            case .uebergeben: return "An AskAlma übergeben"
             }
         }
 
@@ -23,7 +23,7 @@ struct Sitzung: Codable, Identifiable, Equatable {
             case .aufgenommen: return "waveform"
             case .transkribiert: return "text.alignleft"
             case .entwurf: return "doc.text"
-            case .freigegeben: return "checkmark.circle.fill"
+            case .uebergeben: return "checkmark.circle.fill"
             }
         }
     }
@@ -45,8 +45,8 @@ struct Sitzung: Codable, Identifiable, Equatable {
     var aufnahmeDauer: Double = 0
     var transkript: String?
     var entwurf: String = ""
-    var freigegebenePfade: [String] = []
-    var freigegebenAm: Date?
+    /// Zeitpunkt, zu dem der Text für AskAlma zuletzt kopiert wurde.
+    var uebergebenAm: Date?
 
     init(titel: String, reiheID: UUID?, datum: Date = Date(), online: Bool = false) {
         self.titel = titel
@@ -58,8 +58,11 @@ struct Sitzung: Codable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, titel, reiheID, datum, teilnehmende, online, sprache, status, einwilligung
         case mikrofonDatei, systemDatei, versatzMikrofon, versatzSystem, aufnahmeDauer
-        case transkript, entwurf, freigegebenePfade, freigegebenAm
+        case transkript, entwurf, uebergebenAm
     }
+
+    /// Felder älterer Versionen (Nextcloud-Freigabe), werden nur gelesen.
+    private enum AlteKeys: String, CodingKey { case freigegebenAm }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -70,7 +73,9 @@ struct Sitzung: Codable, Identifiable, Equatable {
         teilnehmende = try c.decodeIfPresent(String.self, forKey: .teilnehmende) ?? ""
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
         sprache = try c.decodeIfPresent(String.self, forKey: .sprache) ?? "de"
-        status = try c.decodeIfPresent(Status.self, forKey: .status) ?? .neu
+        // „freigegeben“ stammt aus älteren Versionen mit Nextcloud-Freigabe.
+        let statusText = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
+        status = Status(rawValue: statusText) ?? (statusText == "freigegeben" ? .uebergeben : .neu)
         einwilligung = try c.decodeIfPresent(Bool.self, forKey: .einwilligung) ?? false
         mikrofonDatei = try c.decodeIfPresent(String.self, forKey: .mikrofonDatei)
         systemDatei = try c.decodeIfPresent(String.self, forKey: .systemDatei)
@@ -79,8 +84,8 @@ struct Sitzung: Codable, Identifiable, Equatable {
         aufnahmeDauer = try c.decodeIfPresent(Double.self, forKey: .aufnahmeDauer) ?? 0
         transkript = try c.decodeIfPresent(String.self, forKey: .transkript)
         entwurf = try c.decodeIfPresent(String.self, forKey: .entwurf) ?? ""
-        freigegebenePfade = try c.decodeIfPresent([String].self, forKey: .freigegebenePfade) ?? []
-        freigegebenAm = try c.decodeIfPresent(Date.self, forKey: .freigegebenAm)
+        uebergebenAm = try c.decodeIfPresent(Date.self, forKey: .uebergebenAm)
+            ?? decoder.container(keyedBy: AlteKeys.self).decodeIfPresent(Date.self, forKey: .freigegebenAm)
     }
 
     var hatAufnahme: Bool { mikrofonDatei != nil || systemDatei != nil }
@@ -90,12 +95,8 @@ struct Sitzung: Codable, Identifiable, Equatable {
 struct Einstellungen: Codable, Equatable {
     /// Name im Protokollkopf und für die eigene Spur bei Online-Sitzungen.
     var eigenerName: String = NSFullUserName()
-    /// Lokaler, von der Nextcloud synchronisierter Ordner für Protokolle.
-    var nextcloudOrdner: String = ""
-    var formatWord: Bool = true
-    var formatMarkdown: Bool = true
-    /// Aufnahme und Transkript nach der Freigabe löschen.
-    var aufnahmeLoeschen: Bool = true
+    /// Sitzungen (Aufnahme, Transkript, Entwurf) nach so vielen Tagen automatisch löschen; 0 = nie.
+    var autoLoeschenTage: Int = 14
     /// WhisperKit-Modell; leer bedeutet: für diesen Mac empfohlenes Modell.
     var whisperModell: String = ""
     var ollamaAdresse: String = "http://127.0.0.1:11434"
@@ -118,7 +119,7 @@ struct Einstellungen: Codable, Equatable {
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case eigenerName, nextcloudOrdner, formatWord, formatMarkdown, aufnahmeLoeschen, whisperModell
+        case eigenerName, autoLoeschenTage, whisperModell
         case ollamaAdresse, ollamaModell, ollamaKontext, askAlmaAdresse, tonquelle, echoFilter, einwilligungsText, woerterbuch
     }
 
@@ -126,10 +127,7 @@ struct Einstellungen: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let s = Einstellungen()
         eigenerName = try c.decodeIfPresent(String.self, forKey: .eigenerName) ?? s.eigenerName
-        nextcloudOrdner = try c.decodeIfPresent(String.self, forKey: .nextcloudOrdner) ?? s.nextcloudOrdner
-        formatWord = try c.decodeIfPresent(Bool.self, forKey: .formatWord) ?? s.formatWord
-        formatMarkdown = try c.decodeIfPresent(Bool.self, forKey: .formatMarkdown) ?? s.formatMarkdown
-        aufnahmeLoeschen = try c.decodeIfPresent(Bool.self, forKey: .aufnahmeLoeschen) ?? s.aufnahmeLoeschen
+        autoLoeschenTage = try c.decodeIfPresent(Int.self, forKey: .autoLoeschenTage) ?? s.autoLoeschenTage
         whisperModell = try c.decodeIfPresent(String.self, forKey: .whisperModell) ?? s.whisperModell
         ollamaAdresse = try c.decodeIfPresent(String.self, forKey: .ollamaAdresse) ?? s.ollamaAdresse
         ollamaModell = try c.decodeIfPresent(String.self, forKey: .ollamaModell) ?? s.ollamaModell
@@ -139,11 +137,6 @@ struct Einstellungen: Codable, Equatable {
         echoFilter = try c.decodeIfPresent(Bool.self, forKey: .echoFilter) ?? s.echoFilter
         einwilligungsText = try c.decodeIfPresent(String.self, forKey: .einwilligungsText) ?? s.einwilligungsText
         woerterbuch = try c.decodeIfPresent(String.self, forKey: .woerterbuch) ?? s.woerterbuch
-    }
-
-    var nextcloudURL: URL? {
-        let pfad = nextcloudOrdner.trimmingCharacters(in: .whitespacesAndNewlines)
-        return pfad.isEmpty ? nil : URL(fileURLWithPath: (pfad as NSString).expandingTildeInPath, isDirectory: true)
     }
 
     /// Ob die Ollama-Adresse auf diesen Rechner zeigt.
@@ -167,6 +160,10 @@ struct Einstellungen: Codable, Equatable {
     ]
 
     static let protokollsprachen = ["Deutsch", "Englisch", "Japanisch"]
+
+    static let autoLoeschenOptionen: [Auswahl] = [
+        Auswahl("0", "Nie"), Auswahl("7", "nach 7 Tagen"), Auswahl("14", "nach 14 Tagen"), Auswahl("30", "nach 30 Tagen"),
+    ]
 }
 
 /// Ein Eintrag für Auswahllisten.
@@ -188,7 +185,15 @@ enum Ablage {
         return url
     }
 
-    static var sitzungen: URL { unterordner("Sitzungen") }
+    /// Aufnahmen, Transkripte und Entwürfe. Vom Time-Machine-Backup ausgenommen, damit
+    /// gelöschte Sitzungen nicht in Backups weiterleben.
+    static var sitzungen: URL {
+        var url = unterordner("Sitzungen")
+        var werte = URLResourceValues()
+        werte.isExcludedFromBackup = true
+        try? url.setResourceValues(werte)
+        return url
+    }
     static var vorlagen: URL { unterordner("Vorlagen") }
     static var modelle: URL { unterordner("Modelle") }
     static var einstellungen: URL { basis.appendingPathComponent("einstellungen.json") }
@@ -205,9 +210,6 @@ enum Ablage {
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
-
-    /// Name des gemeinsamen Vorlagenordners in der Nextcloud.
-    static let nextcloudVorlagenOrdner = "_Vorlagen Sitzungsprotokoll"
 
     static let encoder: JSONEncoder = {
         let e = JSONEncoder()
